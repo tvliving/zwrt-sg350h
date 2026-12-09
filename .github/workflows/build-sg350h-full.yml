@@ -40,6 +40,8 @@ env:
   VARIANT: full
   UPSTREAM: fxfall/ZWRT
   UPSTREAM_REF: master
+  # ccache 体积上限；缓存目录由 .config 的 CONFIG_CCACHE_DIR 指向 workspace 根目录
+  CCACHE_MAXSIZE: 3G
 
 jobs:
   build:
@@ -72,7 +74,7 @@ jobs:
             python3-setuptools rsync unzip zlib1g-dev file wget curl \
             ca-certificates subversion libelf-dev swig time patch \
             autoconf automake autopoint bzip2 libtool pkg-config libzstd-dev \
-            cpio device-tree-compiler lzma xz-utils
+            cpio device-tree-compiler lzma xz-utils ccache
           echo "--- host LLVM 版本检查（eBPF 需要 clang>=12 及 llc/opt/llvm-dis/llvm-strip）"
           clang --version | head -1
           for t in clang llc opt llvm-dis llvm-strip; do
@@ -125,6 +127,15 @@ jobs:
             zwrt-dl-${{ env.DEVICE }}-${{ env.VARIANT }}-
             zwrt-dl-${{ env.DEVICE }}-
 
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: zwrt-ccache-${{ env.DEVICE }}-${{ env.VARIANT }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ccache-${{ env.DEVICE }}-${{ env.VARIANT }}-
+            zwrt-ccache-${{ env.DEVICE }}-
+
       - name: Configure ${{ env.DEVICE_LABEL }} + plugins
         working-directory: ZWRT
         run: |
@@ -167,6 +178,11 @@ jobs:
           CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
           CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y
           CONFIG_PACKAGE_luci-theme-argon=y
+
+          # ccache 编译缓存（上游 CCACHE 开关只在 DEVEL 下显形）
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+          CONFIG_CCACHE_DIR="${{ github.workspace }}/.ccache"
           EOF
 
           check() {
@@ -186,6 +202,7 @@ jobs:
               CONFIG_PACKAGE_luci \
               CONFIG_PACKAGE_luci-theme-argon \
               CONFIG_PACKAGE_luci-i18n-base-zh-cn \
+              CONFIG_CCACHE \
               CONFIG_BPF_TOOLCHAIN_HOST \
               CONFIG_KERNEL_DEBUG_INFO_BTF
             do
@@ -247,6 +264,8 @@ jobs:
           set -o pipefail
           make -j"$(nproc)" 2>&1 | tee build.log
           df -h /
+          echo "--- ccache 统计"
+          CCACHE_DIR="${{ github.workspace }}/.ccache" ccache -s || true
 
       - name: Verify kernel BTF and image packages
         working-directory: ZWRT
