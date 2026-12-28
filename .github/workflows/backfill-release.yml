@@ -3,6 +3,9 @@ name: Backfill release from artifact
 # 兜底工具：把某次已完成 run 的固件 artifact 直接发成 Release。
 # 适用场景：构建成功但发布步骤被跳过/失败（比如本次 run 用的是旧版工作流）。
 # runner 侧下载，不经过本地带宽。
+#
+# 与常规 publish 共用 concurrency 锁（publish-<机型>）：不会与正在进行的发布互相覆盖；
+# 若目标 Release 已存在，会先下载其现有资产再重写 notes，不会丢掉另一变体的记录。
 
 on:
   workflow_dispatch:
@@ -13,6 +16,12 @@ on:
       tag:
         description: "Release tag"
         required: true
+      device_label:
+        description: "机型展示名（如 SG350H）"
+        required: true
+      device:
+        description: "机型代号（如 star_sg350h）"
+        required: true
 
 permissions:
   contents: write
@@ -22,51 +31,142 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: publish-${{ inputs.device }}
+      cancel-in-progress: false
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       REPO: ${{ github.repository }}
       RUN_ID: ${{ inputs.run_id }}
       TAG: ${{ inputs.tag }}
+      DEVICE_LABEL: ${{ inputs.device_label }}
+      DEVICE: ${{ inputs.device }}
 
     steps:
+      - name: Checkout build repo (make_notes.py 等仓库内脚本依赖此步骤)
+        uses: actions/checkout@v4
+
       - name: Download artifacts of run
         run: |
           mkdir -p out
           gh run download "$RUN_ID" --repo "$REPO" --dir raw
           find raw -type f -print
-          find raw -type f -exec cp -v {} out/ \;
+          # 只取发布需要的产物，避免把 build-log 等其它 artifact 平铺混进来（同名互相覆盖）
+          find raw -type f \( -name '*.zip' -o -name '*.bin' -o -name '*.itb' \
+            -o -name '*.manifest' -o -name 'profiles.json' -o -name 'meta-*.json' \) \
+            -exec cp -v {} out/ \;
           ls -lh out
           test -n "$(ls -A out)" || { echo "::error::没有取到产物"; exit 1; }
 
       - name: Show firmware info
         run: |
           for f in out/*; do
+            [ -f "$f" ] || continue
             echo "== $(basename "$f")  $(du -h "$f" | cut -f1)"
           done
-          if ls out/*.bin >/dev/null 2>&1; then
-            echo "sysupgrade: $(basename "$(ls out/*sysupgrade*.bin | head -1)")"
+          if ls out/*.zip >/dev/null 2>&1; then
+            up=$(ls out/*sysupgrade*.zip 2>/dev/null | head -1 || true)
+            if [ -n "$up" ]; then
+              echo "sysupgrade: $(basename "$up")"
+            fi
+          elif ls out/*.bin >/dev/null 2>&1; then
+            up=$(ls out/*sysupgrade*.bin 2>/dev/null | head -1 || true)
+            if [ -n "$up" ]; then
+              echo "sysupgrade: $(basename "$up")"
+            fi
           fi
+
+      - name: Resolve metadata and upstream info
+        run: |
+          # 优先用 run 产物里自带的 meta JSON（新版工作流构建的产物），
+          # 没有则合成一份最小 meta（版本号走脚本默认值）
+          META=""
+          for m in out/meta-*.json; do
+            if [ -f "$m" ]; then META="$m"; break; fi
+          done
+          if [ -z "$META" ]; then
+            META=out/meta-backfill.json
+            python3 - "$DEVICE" "$META" <<'PY'
+          import hashlib, json, os, sys
+
+          device = sys.argv[1]
+          images = []
+          for p in sorted(os.listdir("out")):
+              if p.endswith((".bin", ".itb")):
+                  h = hashlib.sha256()
+                  with open(os.path.join("out", p), "rb") as fh:
+                      for chunk in iter(lambda: fh.read(1 << 20), b""):
+                          h.update(chunk)
+                  images.append({
+                      "name": p,
+                      "size": os.path.getsize(os.path.join("out", p)),
+                      "sha256": h.hexdigest(),
+                  })
+          meta = {
+              "device": device,
+              "variant": "backfill",
+              "upstream": "fxfall/ZWRT",
+              "upstream_ref": "next",
+              "upstream_sha": "",
+              "images": images,
+          }
+          with open(sys.argv[2], "w", encoding="utf-8") as fh:
+              json.dump(meta, fh, indent=2, ensure_ascii=False)
+          PY
+          fi
+          echo "META=$META" >> "$GITHUB_ENV"
+          cat "$META"
+          # 从 meta 读取真实的 upstream / ref / sha（不再硬编码空字符串）
+          python3 - "$META" <<'PY' >> "$GITHUB_ENV"
+          import json, sys
+
+          m = json.load(open(sys.argv[1], encoding="utf-8"))
+
+          def clean(value, default=""):
+              text = str(value or default).replace("\n", " ").replace("\r", " ").strip()
+              return text
+
+          print("META_UPSTREAM=" + clean(m.get("upstream"), "fxfall/ZWRT"))
+          print("META_UPSTREAM_REF=" + clean(m.get("upstream_ref"), "next"))
+          print("META_UPSTREAM_SHA=" + clean(m.get("upstream_sha"), ""))
+          PY
 
       - name: Create or update release
         run: |
-          ASSETS=$(cd out && ls -1 | sed 's/^/- `/; s/$/`/')
-          NOTES=$(cat <<EOF
-          固件来自 [run #${RUN_ID}](https://github.com/${REPO}/actions/runs/${RUN_ID})，
-          纯上游 \`fxfall/ZWRT\` 编译，未对源码做任何修改。
+          # 优先上传压缩包（新产物）；旧 artifact 没有 zip 时退回散装固件
+          FW=$(find out -maxdepth 1 -type f -name '*.zip' | sort)
+          if [ -z "$FW" ]; then
+            FW=$(find out -maxdepth 1 -type f \( -name '*.bin' -o -name '*.itb' \) | sort)
+          fi
 
-          ### 产物
+          # 若 Release 已存在（例如 plain 已发布），先把现有资产拉到 existing/ 作为
+          # 另一变体的兜底清单；同名资产仍以本地产物为准（make_notes.py 优先级：dist > other）
+          EXTRA_ARGS=()
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            mkdir -p existing
+            gh release download "$TAG" --repo "$REPO" --dir existing --clobber || true
+            EXTRA_ARGS=(--other existing)
+          fi
 
-          ${ASSETS}
-
-          \`*sysupgrade.bin\` 用于网页升级，\`*initramfs.itb\` 用于 TTL/TFTP 内存引导救砖。
-          刷机前请阅读上游 [docs/README.md](https://github.com/fxfall/ZWRT/blob/master/docs/README.md) 的分区红线。
-          EOF
-          )
+          python3 .github/scripts/make_notes.py \
+            --meta "$META" \
+            --dist out \
+            "${EXTRA_ARGS[@]}" \
+            --device-label "$DEVICE_LABEL" --device "$DEVICE" \
+            --tag "$TAG" \
+            --upstream "$META_UPSTREAM" --upstream-ref "$META_UPSTREAM_REF" --upstream-sha "$META_UPSTREAM_SHA" \
+            --run-url "https://github.com/${REPO}/actions/runs/${RUN_ID}" \
+            --output notes.md
+          NOTES=$(cat notes.md)
 
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" out/* --repo "$REPO" --clobber
+            gh release upload "$TAG" $FW --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" --notes "$NOTES"
           else
-            gh release create "$TAG" out/* --repo "$REPO" \
-              --title "ZWRT ${TAG}" --notes "$NOTES" --target main --latest
+            gh release create "$TAG" $FW --repo "$REPO" \
+              --title "ZWRT ${DEVICE_LABEL} ${TAG}" --notes "$NOTES" --target main --latest
           fi
           echo "https://github.com/${REPO}/releases/tag/${TAG}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep newest 3 releases
+        run: bash .github/scripts/prune_releases.sh
